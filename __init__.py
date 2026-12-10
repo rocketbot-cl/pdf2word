@@ -19,27 +19,57 @@ Para obtener la Opcion seleccionada:
 
 
 Para instalar librerias se debe ingresar por terminal a la carpeta "libs"
-    
+
     pip install <package> -t .
 
 """
-import sys
 import os
-import requests
-base_path = tmp_global_obj["basepath"]
-cur_path = base_path + 'modules' + os.sep + 'pdf2word' + os.sep + 'libs' + os.sep
-sys.path.append(cur_path)
-print(cur_path)
-import groupdocs_conversion_cloud
 
-"""
-    Obtengo el modulo que fue invocado
-"""
+
+def request(method, url, timeout=None, retries=3, **kwargs):
+    import time
+    import requests
+
+    if timeout is None:
+        timeout = (30, 60 if method.upper() == "GET" else 300)
+    elif isinstance(timeout, str):
+        timeout = float(timeout)
+    if isinstance(timeout, (int, float)):
+        timeout = (timeout, timeout)
+
+    last_exception = None
+    for attempt in range(retries):
+        try:
+            return requests.request(method, url, timeout=timeout, **kwargs)
+        except requests.exceptions.ConnectTimeout:
+            raise Exception(f"Could not connect within {timeout[0]:g} seconds.")
+        except requests.exceptions.ReadTimeout:
+            raise Exception(f"Server did not respond within {timeout[1]:g} seconds.")
+        except requests.exceptions.ConnectionError as error:
+            last_exception = error
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise Exception(f"Connection error after {retries} attempts: {error}")
+    if last_exception:
+        raise last_exception
+
+
 module = GetParams("module")
-global app_sid
-global app_key
 
 if module == "pdf2word":
+
+    default_connect_timeout = 30
+    default_read_timeout = 300
+
+    timeout_opcional = GetParams("timeout_opcional")
+    if timeout_opcional not in (None, ""):
+        custom_timeout = float(timeout_opcional)
+        if custom_timeout <= 0:
+            raise ValueError("timeout_opcional must be greater than zero.")
+        sdk_timeout = (custom_timeout, custom_timeout)
+    else:
+        sdk_timeout = (default_connect_timeout, default_read_timeout)
 
     app_sid = GetParams("app_sid")
     app_key = GetParams("app_key")
@@ -48,73 +78,58 @@ if module == "pdf2word":
 
     try:
 
-        # Create instance of the API
-        convert_api = groupdocs_conversion_cloud.ConvertApi.from_keys(app_sid, app_key)
-        file_api = groupdocs_conversion_cloud.FileApi.from_keys(app_sid, app_key)
+        if not app_sid or not app_key:
+            raise Exception("Debe indicar app_sid y app_key de GroupDocs.")
+        if not path_pdf or not os.path.isfile(path_pdf):
+            raise Exception("No se encontro el archivo PDF: " + str(path_pdf))
+        if not path_word:
+            raise Exception("Debe indicar la ruta del archivo Word de salida.")
 
-        # upload soruce file to storage
-        filename = '02_pages.pdf'
-        remote_name = '02_pages.pdf'
-        output_name = 'sample.docx'
-        strformat = 'docx'
+        token_response = request(
+            "POST",
+            "https://api.groupdocs.cloud/connect/token",
+            timeout=sdk_timeout,
+            data={
+                "grant_type": "client_credentials",
+                "client_id": app_sid,
+                "client_secret": app_key,
+            },
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+        )
+        access_token = token_response.json().get("access_token")
+        if not access_token:
+            raise Exception(
+                "No se pudo obtener el token de GroupDocs: " + token_response.text
+            )
 
-        request_upload = groupdocs_conversion_cloud.UploadFileRequest(path_pdf, path_pdf)
-        response_upload = file_api.upload_file(request_upload)
+        with open(path_pdf, "rb") as pdf_file:
+            pdf_data = pdf_file.read()
 
-        # Convert PDF to Word document
-        settings = groupdocs_conversion_cloud.ConvertSettings()
-        settings.file_path = path_pdf
-        settings.format = strformat
-        settings.output_path = output_name
+        convert_response = request(
+            "PUT",
+            "https://api.groupdocs.cloud/v2.0/conversion",
+            timeout=sdk_timeout,
+            params={"format": "docx"},
+            headers={
+                "Authorization": "Bearer " + access_token,
+                "Accept": "application/json",
+                "Content-Type": "application/octet-stream",
+            },
+            data=pdf_data,
+        )
+        if convert_response.status_code != 200:
+            raise Exception(
+                "Error al convertir el PDF (HTTP "
+                + str(convert_response.status_code)
+                + "): "
+                + convert_response.text
+            )
 
-        loadOptions = groupdocs_conversion_cloud.PdfLoadOptions()
-        loadOptions.hide_pdf_annotations = True
-        loadOptions.remove_embedded_files = False
-        loadOptions.flatten_all_fields = True
-
-        settings.load_options = loadOptions
-
-        convertOptions = groupdocs_conversion_cloud.DocxConvertOptions()
-        #convertOptions.from_page = 2
-        #convertOptions.pages_count = 2
-
-        settings.convert_options = convertOptions
-        settings.output_path = "converted\\todocx"
-
-        request = groupdocs_conversion_cloud.ConvertDocumentRequest(settings)
-        response = convert_api.convert_document(request)[0].url
-
-        #print("Document converted successfully: " + str(response))
-
-        url_ = str(response)
-
-        url_token = "https://api.groupdocs.cloud/connect/token"
-
-        payload = "client_id="+app_sid+"&client_secret="+app_key+"&grant_type=client_credentials"
-        headers = {
-            'Content-Type': "application/x-www-form-urlencoded",
-            'Accept': "application/json"
-        }
-
-        response = requests.request("POST", url_token, data=payload, headers=headers)
-
-        #print('TOKEN',response.text)
-
-        token_ = eval(response.text)
-        key, val = next(iter(token_.items()))
-        token_ = str(val)
-
-        headers = {
-            'Authorization': "Bearer "+token_+""
-        }
-
-        response = requests.request("GET", url_, headers=headers)
-
-        #print('DOWNLOAD',response.text)
-
-        with open(path_word, "wb") as f:
-            f.write(response.content)
-            f.close()
+        with open(path_word, "wb") as word_file:
+            word_file.write(convert_response.content)
 
     except Exception as e:
         PrintException()
